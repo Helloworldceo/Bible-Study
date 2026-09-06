@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react';
+import { Analytics } from '@vercel/analytics/react';
 import { Navbar } from './components/Navbar';
 import { BibleReader } from './components/BibleReader';
 import { DevotionalView } from './components/DevotionalView';
@@ -592,6 +593,9 @@ export const App: React.FC = () => {
           King James Version / World English Bible (English) & መጽሐፍ ቅዱስ (አማርኛ) • Offline-First & Cloud-Synced
         </p>
       </footer>
+
+      {/* Vercel Web Analytics */}
+      <Analytics />
 
     </div>
   );
