@@ -44,6 +44,7 @@ import {
   type DiscordConfig,
 } from './db.js'; // see the note in api/index.ts on why this extension is required
 import { DISCORD_VERSE_POOL, getVerseForDate, type DiscordVerse } from './discordVerses.js';
+import { getPrayerForDate, type DailyPrayer } from './dailyPrayers.js';
 
 dotenv.config();
 
@@ -271,11 +272,15 @@ app.post('/api/auth/google', async (req, res) => {
     const normalizedEmail = payload.email.toLowerCase().trim();
 
     let user = await getUserByGoogleId(googleId);
+    let passwordRemoved = false;
     if (!user) {
       const existingByEmail = await getUserByEmail(normalizedEmail);
       if (existingByEmail) {
-        await linkGoogleAccount(existingByEmail.id, googleId);
-        user = { ...existingByEmail, googleId };
+        // See linkGoogleAccount in db.ts: Google has just proven this
+        // person owns the email, the existing password never was, so the
+        // password and its sessions are revoked as part of linking.
+        ({ passwordRemoved } = await linkGoogleAccount(existingByEmail.id, googleId));
+        user = { ...existingByEmail, googleId, passwordHash: undefined, passwordSalt: undefined };
       } else {
         const newUser: StoredUser = {
           id: `user-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`,
@@ -299,6 +304,7 @@ app.post('/api/auth/google', async (req, res) => {
       token,
       user: toPublicUser(user),
       cloudData: user.data || null,
+      passwordRemoved,
     });
   } catch (err: any) {
     console.error('Google Sign-In error:', err);
@@ -311,24 +317,24 @@ app.get('/api/auth/me', requireAuth, async (req, res) => {
 });
 
 // --- MULTI-DEVICE CLOUD SYNC ---
-app.post('/api/sync/push', async (req, res) => {
+// Both require a valid session. Push used to answer "synchronized
+// successfully" even when the token was missing or expired and nothing was
+// saved, so the app showed a fresh "last synced" time for data that never
+// left the device. The client pulls and merges before every push (see
+// handleCloudSync in App.tsx), so the server just stores the merged copy.
+app.post('/api/sync/push', requireAuth, async (req, res) => {
   try {
-    const authHeader = req.headers.authorization;
-    const token = authHeader?.startsWith('Bearer ') ? authHeader.substring(7) : null;
     const { payload } = req.body;
-
-    if (!payload) {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
       return res.status(400).json({ error: 'Missing sync payload.' });
     }
 
-    const userId = token ? await getUserIdByToken(token) : undefined;
-    if (userId) {
-      await updateUserData(userId, payload, new Date().toISOString());
-    }
+    const syncedAt = new Date().toISOString();
+    await updateUserData(req.authUser!.id, payload, syncedAt);
 
     return res.json({
       success: true,
-      syncedAt: new Date().toISOString(),
+      syncedAt,
       message: 'Cloud data synchronized successfully across your devices.'
     });
   } catch (err: any) {
@@ -336,16 +342,11 @@ app.post('/api/sync/push', async (req, res) => {
   }
 });
 
-app.get('/api/sync/pull', async (req, res) => {
+app.get('/api/sync/pull', requireAuth, async (req, res) => {
   try {
-    const authHeader = req.headers.authorization;
-    const token = authHeader?.startsWith('Bearer ') ? authHeader.substring(7) : null;
-    const userId = token ? await getUserIdByToken(token) : undefined;
-    const targetUser = userId ? await getUserById(userId) : undefined;
-
     return res.json({
-      data: targetUser?.data || null,
-      lastSyncedAt: targetUser?.lastSyncedAt || null
+      data: req.authUser!.data || null,
+      lastSyncedAt: req.authUser!.lastSyncedAt || null
     });
   } catch (err: any) {
     return res.status(500).json({ error: err.message || 'Pull sync failed' });
@@ -583,7 +584,18 @@ app.get('/api/push/daily-reminder', async (req, res) => {
 
 // --- DISCORD INTEGRATION API ---
 
-function buildVerseEmbedPayload(verse: DiscordVerse, language: 'both' | 'en' | 'am', customMessage?: string) {
+function buildPrayerFieldValue(prayer: DailyPrayer, language: 'both' | 'en' | 'am'): string {
+  if (language === 'en') return prayer.en;
+  if (language === 'am') return prayer.am;
+  return `${prayer.en}\n\n${prayer.am}`;
+}
+
+function buildVerseEmbedPayload(
+  verse: DiscordVerse,
+  language: 'both' | 'en' | 'am',
+  customMessage?: string,
+  prayer: DailyPrayer = getPrayerForDate()
+) {
   let descriptionText = '';
   if (language === 'en') {
     descriptionText = `📖 **${verse.refEn}**\n\n> "${verse.en}"\n\n*Theme:* **${verse.theme}**`;
@@ -606,10 +618,14 @@ function buildVerseEmbedPayload(verse: DiscordVerse, language: 'both' | 'en' | '
         color: 0xD97706, // Rich gold / amber
         fields: [
           {
-            name: '🙏 Daily Prayer Focus | የዛሬ ጸሎት',
-            value: language === 'am'
-              ? 'ጌታ ሆይ፥ ዛሬ በቅዱስ ቃልህና በሰላምህ ምራኝ፤ ልቤንም በጸጋህ አበርታው። አሜን።'
-              : 'Lord, guide my steps today by Your living Word and fill my heart with Your unshakeable peace. Amen.',
+            // A different prayer every day (see dailyPrayers.ts) -- this
+            // used to be the same fixed sentence on every post.
+            name: language === 'am'
+              ? `🙏 የዛሬ ጸሎት — ${prayer.titleAm}`
+              : language === 'en'
+                ? `🙏 Today's Prayer — ${prayer.titleEn}`
+                : `🙏 Today's Prayer | የዛሬ ጸሎት — ${prayer.titleEn}`,
+            value: buildPrayerFieldValue(prayer, language),
             inline: false
           }
         ],
@@ -736,8 +752,10 @@ app.get('/api/discord/daily-post', async (req, res) => {
       return res.json({ skipped: true, reason: 'Already posted today.' });
     }
 
-    const verse = getVerseForDate();
-    const embedPayload = buildVerseEmbedPayload(verse, config.language);
+    const today = new Date();
+    const verse = getVerseForDate(today);
+    const prayer = getPrayerForDate(today);
+    const embedPayload = buildVerseEmbedPayload(verse, config.language, undefined, prayer);
     const result = await sendToDiscordWebhook(config.webhookUrl, embedPayload);
 
     if (!result.ok) {
@@ -746,7 +764,7 @@ app.get('/api/discord/daily-post', async (req, res) => {
     }
 
     await logDiscordDelivery({ sentAt: new Date().toISOString(), verseRef: verse.refEn, triggerSource: 'cron', status: 'success' });
-    return res.json({ success: true, verse });
+    return res.json({ success: true, verse, prayer: prayer.titleEn });
   } catch (err: any) {
     await logDiscordDelivery({ sentAt: new Date().toISOString(), verseRef: 'unknown', triggerSource: 'cron', status: 'error', errorMessage: err.message }).catch(() => {});
     return res.status(500).json({ error: err.message || 'Daily post failed.' });

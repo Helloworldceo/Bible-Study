@@ -245,4 +245,14 @@ export interface SyncPayload {
   stats: UserStats;
   lastReadPosition?: { bookId: string; chapter: number };
   quizProgress?: Record<string, QuizSetProgress>;
+  // Deleted item keys per collection (key -> ISO time deleted), so a merge
+  // with another device's copy doesn't bring deleted items back.
+  deleted?: SyncTombstones;
+}
+
+export interface SyncTombstones {
+  highlights?: Record<string, string>;
+  bookmarks?: Record<string, string>;
+  notes?: Record<string, string>;
+  prayers?: Record<string, string>;
 }

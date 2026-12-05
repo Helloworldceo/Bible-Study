@@ -1,4 +1,5 @@
-import { BookmarkItem, HighlightItem, NoteItem, PrayerItem, QuizSetProgress, StudyPlan, SyncPayload, UserPlanProgress, UserStats } from '../types';
+import { BookmarkItem, HighlightItem, NoteItem, PrayerItem, QuizSetProgress, StudyPlan, SyncPayload, SyncTombstones, UserPlanProgress, UserStats } from '../types';
+import { computeStreak, localDateKey, mergeSyncPayloads } from './syncMerge';
 
 const STORAGE_KEYS = {
   HIGHLIGHTS: 'berean_highlights_v1',
@@ -13,7 +14,12 @@ const STORAGE_KEYS = {
   AUTH_USER: 'berean_auth_user_v1',
   AUTH_TOKEN: 'berean_auth_token_v1',
   APP_LANG: 'berean_app_lang_v1',
+  // Ids of items deleted on this device, so a sync with another device
+  // doesn't merge them straight back in (see syncMerge.ts).
+  TOMBSTONES: 'berean_deleted_items_v1',
 };
+
+type TombstoneCollection = keyof SyncTombstones;
 
 const BIBLE_DB_NAME = 'berean_bible_cache_v1';
 const BIBLE_STORE_NAME = 'books';
@@ -52,6 +58,32 @@ const DEFAULT_STATS: UserStats = {
 };
 
 export class StorageManager {
+  static getTombstones(): SyncTombstones {
+    try {
+      const data = localStorage.getItem(STORAGE_KEYS.TOMBSTONES);
+      return data ? JSON.parse(data) : {};
+    } catch {
+      return {};
+    }
+  }
+
+  private static addTombstone(collection: TombstoneCollection, key: string): void {
+    const all = this.getTombstones();
+    all[collection] = { ...(all[collection] || {}), [key]: new Date().toISOString() };
+    localStorage.setItem(STORAGE_KEYS.TOMBSTONES, JSON.stringify(all));
+  }
+
+  // Re-adding something that was deleted earlier (e.g. highlighting the
+  // same verse again) has to clear its tombstone, or the next sync would
+  // drop it.
+  private static clearTombstone(collection: TombstoneCollection, key: string): void {
+    const all = this.getTombstones();
+    if (all[collection]?.[key]) {
+      delete all[collection]![key];
+      localStorage.setItem(STORAGE_KEYS.TOMBSTONES, JSON.stringify(all));
+    }
+  }
+
   static getHighlights(): HighlightItem[] {
     try {
       const data = localStorage.getItem(STORAGE_KEYS.HIGHLIGHTS);
@@ -66,12 +98,14 @@ export class StorageManager {
     const filtered = list.filter(h => h.verseId !== item.verseId);
     filtered.push(item);
     localStorage.setItem(STORAGE_KEYS.HIGHLIGHTS, JSON.stringify(filtered));
+    this.clearTombstone('highlights', item.verseId);
     return filtered;
   }
 
   static removeHighlight(verseId: string): HighlightItem[] {
     const list = this.getHighlights().filter(h => h.verseId !== verseId);
     localStorage.setItem(STORAGE_KEYS.HIGHLIGHTS, JSON.stringify(list));
+    this.addTombstone('highlights', verseId);
     return list;
   }
 
@@ -91,9 +125,11 @@ export class StorageManager {
     if (index >= 0) {
       list.splice(index, 1);
       isBookmarked = false;
+      this.addTombstone('bookmarks', item.verseId);
     } else {
       list.unshift(item);
       isBookmarked = true;
+      this.clearTombstone('bookmarks', item.verseId);
     }
     localStorage.setItem(STORAGE_KEYS.BOOKMARKS, JSON.stringify(list));
     return { list, isBookmarked };
@@ -124,6 +160,7 @@ export class StorageManager {
   static deleteNote(id: string): NoteItem[] {
     const list = this.getNotes().filter(n => n.id !== id);
     localStorage.setItem(STORAGE_KEYS.NOTES, JSON.stringify(list));
+    this.addTombstone('notes', id);
     return list;
   }
 
@@ -151,6 +188,7 @@ export class StorageManager {
   static deletePrayer(id: string): PrayerItem[] {
     const list = this.getPrayers().filter(p => p.id !== id);
     localStorage.setItem(STORAGE_KEYS.PRAYERS, JSON.stringify(list));
+    this.addTombstone('prayers', id);
     return list;
   }
 
@@ -186,30 +224,38 @@ export class StorageManager {
     return list;
   }
 
+  // Always returns a fresh object (never DEFAULT_STATS itself, which callers
+  // mutate), with streakDays recomputed from readingDates -- so a streak
+  // shows 0 once a day has been missed instead of the last stored number.
   static getStats(): UserStats {
+    let stats: UserStats;
     try {
       const data = localStorage.getItem(STORAGE_KEYS.STATS);
-      return data ? JSON.parse(data) : DEFAULT_STATS;
+      stats = data ? { ...DEFAULT_STATS, ...JSON.parse(data) } : { ...DEFAULT_STATS };
     } catch {
-      return DEFAULT_STATS;
+      stats = { ...DEFAULT_STATS };
     }
+    stats.readingDates = Array.isArray(stats.readingDates) ? [...stats.readingDates] : [];
+    stats.streakDays = computeStreak(stats.readingDates);
+    return stats;
   }
 
   static saveStats(stats: UserStats): void {
     localStorage.setItem(STORAGE_KEYS.STATS, JSON.stringify(stats));
   }
 
-  // Shared streak logic -- bumps the daily streak once per calendar day
-  // regardless of *which* activity triggered it (reading a chapter or
-  // completing a quiz), without touching chapter-specific counters.
+  // Shared streak logic -- marks today (in the reader's own time zone) as
+  // active regardless of *which* activity triggered it (reading a chapter
+  // or completing a quiz). The streak itself is derived from readingDates:
+  // consecutive days ending today or yesterday, so missing a day resets it.
   static recordDailyActivity(): void {
     const stats = this.getStats();
-    const today = new Date().toISOString().split('T')[0];
+    const today = localDateKey();
 
     if (!stats.readingDates.includes(today)) {
       stats.readingDates.push(today);
-      stats.streakDays += 1;
     }
+    stats.streakDays = computeStreak(stats.readingDates);
     stats.lastActiveDate = today;
     this.saveStats(stats);
   }
@@ -329,6 +375,7 @@ export class StorageManager {
       stats: this.getStats(),
       lastReadPosition: this.getLastReadPosition() ?? undefined,
       quizProgress: this.getQuizProgress(),
+      deleted: this.getTombstones(),
     };
   }
 
@@ -342,5 +389,15 @@ export class StorageManager {
     if (payload.stats) localStorage.setItem(STORAGE_KEYS.STATS, JSON.stringify(payload.stats));
     if (payload.lastReadPosition) localStorage.setItem(STORAGE_KEYS.LAST_READ_POSITION, JSON.stringify(payload.lastReadPosition));
     if (payload.quizProgress) localStorage.setItem(STORAGE_KEYS.QUIZ_PROGRESS, JSON.stringify(payload.quizProgress));
+    if (payload.deleted) localStorage.setItem(STORAGE_KEYS.TOMBSTONES, JSON.stringify(payload.deleted));
+  }
+
+  // Combines what's in the cloud with what's on this device instead of
+  // letting either side overwrite the other, then stores the result
+  // locally. Returns the merged payload so the caller can push it back.
+  static mergeWithCloudData(cloud: Partial<SyncPayload> | null | undefined): SyncPayload {
+    const merged = mergeSyncPayloads(this.exportAllData(), cloud);
+    this.importAllData(merged);
+    return merged;
   }
 }
