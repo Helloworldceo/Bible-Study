@@ -220,8 +220,29 @@ export async function setUsername(userId: string, username: string): Promise<voi
 // Links a Google identity to an existing email/password account the first
 // time someone signs in with Google using the same email they already
 // registered with -- so they end up with one account, not two.
-export async function linkGoogleAccount(userId: string, googleId: string): Promise<void> {
-  await getSql()`UPDATE users SET google_id = ${googleId} WHERE id = ${userId}`;
+//
+// Email/password sign-up never proves the person owns that address, but a
+// Google sign-in does. So when Google links to an account that has a
+// password, that password (and every session made with it) is dropped:
+// otherwise someone could register with another person's email first, wait
+// for the real owner to sign in with Google, and keep a password into the
+// owner's account. Returns whether a password was removed.
+export async function linkGoogleAccount(userId: string, googleId: string): Promise<{ passwordRemoved: boolean }> {
+  const rows = (await getSql()`
+    UPDATE users u SET google_id = ${googleId}, password_hash = NULL, password_salt = NULL
+    FROM (SELECT id, password_hash IS NOT NULL AS had_password FROM users WHERE id = ${userId}) prev
+    WHERE u.id = prev.id
+    RETURNING prev.had_password
+  `) as { had_password: boolean }[];
+  const passwordRemoved = Boolean(rows[0]?.had_password);
+  if (passwordRemoved) {
+    await revokeAllTokensForUser(userId);
+  }
+  return { passwordRemoved };
+}
+
+export async function revokeAllTokensForUser(userId: string): Promise<void> {
+  await getSql()`DELETE FROM tokens WHERE user_id = ${userId}`;
 }
 
 export async function updateUserData(userId: string, data: any, syncedAt: string): Promise<void> {
@@ -321,12 +342,14 @@ export async function getRecentDiscordDeliveries(limit = 10): Promise<DiscordDel
   }));
 }
 
-// Has a *successful* delivery already gone out today (UTC)? Guards against
-// double-posting if the cron fires more than once, or overlaps a manual send.
+// Has today's (UTC) *automatic* post already gone out? Guards against
+// double-posting if the cron fires more than once. Manual test sends from
+// the admin hub don't count -- they used to, so testing the webhook in the
+// morning silently cancelled that day's scheduled verse and prayer.
 export async function hasSuccessfulDeliveryToday(): Promise<boolean> {
   const rows = (await getSql()`
     SELECT 1 FROM discord_delivery_log
-    WHERE status = 'success' AND sent_at >= date_trunc('day', now())
+    WHERE status = 'success' AND trigger_source = 'cron' AND sent_at >= date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
     LIMIT 1
   `) as unknown[];
   return rows.length > 0;

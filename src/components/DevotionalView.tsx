@@ -13,7 +13,8 @@ import { audioReader, AudioLangMode } from '../utils/audioReaderService';
 interface DevotionalViewProps {
   lang: Language;
   onOpenPassageInBible: (bookId: string, chapter: number) => void;
-  onSendDiscordVerse: (ref: string) => Promise<{ success: boolean; message: string }>;
+  // Only passed for the site admin -- posting to Discord is admin-only.
+  onSendDiscordVerse?: (ref: string) => Promise<{ success: boolean; message: string }>;
   onSaveReflectionNote: (title: string, content: string, tags: string[]) => void;
 }
 
@@ -86,6 +87,7 @@ export const DevotionalView: React.FC<DevotionalViewProps> = ({
   };
 
   const handleSendToDiscord = async () => {
+    if (!onSendDiscordVerse) return;
     setDiscordStatus('Dispatching devotional verse to Discord...');
     try {
       const res = await onSendDiscordVerse(activeDevotional.scriptureRefEn);
@@ -219,7 +221,8 @@ export const DevotionalView: React.FC<DevotionalViewProps> = ({
             )}
           </div>
 
-          {/* Send to Discord */}
+          {/* Send to Discord (admin only) */}
+          {onSendDiscordVerse && (
           <button
             onClick={handleSendToDiscord}
             className="p-2.5 rounded-xl bg-indigo-50 dark:bg-indigo-950/40 hover:bg-indigo-100 dark:hover:bg-indigo-900/60 border border-indigo-200 dark:border-indigo-800 text-indigo-700 dark:text-indigo-300 text-xs font-semibold flex items-center gap-1.5 transition-colors"
@@ -227,6 +230,7 @@ export const DevotionalView: React.FC<DevotionalViewProps> = ({
             <Send className="w-4 h-4" />
             <span className="hidden sm:inline">Discord</span>
           </button>
+          )}
 
           <button
             onClick={handleNext}

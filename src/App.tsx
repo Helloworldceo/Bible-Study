@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { Navbar } from './components/Navbar';
 import { BibleReader } from './components/BibleReader';
 import { DevotionalView } from './components/DevotionalView';
@@ -20,6 +20,8 @@ import {
   UserProfile, UserStats
 } from './types';
 import { StorageManager } from './utils/offlineStorage';
+
+const AUTH_TOKEN_KEY = 'berean_auth_token_v1';
 import { useTranslation } from './utils/translations';
 
 export const App: React.FC = () => {
@@ -85,59 +87,109 @@ export const App: React.FC = () => {
     };
   }, []);
 
-  // Check stored auth session
+  // Re-read every synced collection from local storage into React state --
+  // used after a sync merges in data from another device.
+  const reloadStateFromStorage = useCallback(() => {
+    setHighlights(StorageManager.getHighlights());
+    setBookmarks(StorageManager.getBookmarks());
+    setNotes(StorageManager.getNotes());
+    setPrayers(StorageManager.getPrayers());
+    setPlansProgress(StorageManager.getPlansProgress());
+    setCustomPlans(StorageManager.getCustomPlans());
+    setQuizProgress(StorageManager.getQuizProgress());
+    setStats(StorageManager.getStats());
+  }, []);
+
+  // Cloud Synchronization Handler -- pull, merge, then push. This used to
+  // push this device's whole local copy blindly, so an older phone that was
+  // still signed in would overwrite newer progress from another device the
+  // moment it opened the app. Now the cloud copy is merged in first (see
+  // syncMerge.ts) and only the combined result is pushed back. Syncs are
+  // chained so two never interleave.
+  const syncChainRef = useRef<Promise<void>>(Promise.resolve());
+  const handleCloudSync = useCallback((): Promise<void> => {
+    const run = async () => {
+      const token = localStorage.getItem(AUTH_TOKEN_KEY);
+      if (!token) return; // signed out: everything stays local
+      setIsSyncing(true);
+      try {
+        const authHeader = { Authorization: `Bearer ${token}` };
+        const pullRes = await fetch('/api/sync/pull', { headers: authHeader });
+        if (pullRes.status === 401) {
+          // Session no longer valid -- sign out locally rather than
+          // pretending the data was saved.
+          localStorage.removeItem(AUTH_TOKEN_KEY);
+          setUser(null);
+          return;
+        }
+        if (!pullRes.ok) throw new Error(`Pull failed (${pullRes.status})`);
+        const pulled = await pullRes.json();
+
+        const merged = StorageManager.mergeWithCloudData(pulled.data);
+        reloadStateFromStorage();
+
+        const pushRes = await fetch('/api/sync/push', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...authHeader },
+          body: JSON.stringify({ payload: merged }),
+        });
+        if (!pushRes.ok) throw new Error(`Push failed (${pushRes.status})`);
+        const data = await pushRes.json();
+        if (data.syncedAt) setLastSyncedAt(data.syncedAt);
+      } catch (err) {
+        console.warn('Cloud sync failed; data is safely stored locally and will sync next time.', err);
+      } finally {
+        setIsSyncing(false);
+      }
+    };
+    syncChainRef.current = syncChainRef.current.then(run, run);
+    return syncChainRef.current;
+  }, [reloadStateFromStorage]);
+
+  // Check stored auth session, then bring this device up to date with the
+  // cloud copy before anything gets pushed from it.
   useEffect(() => {
-    const token = localStorage.getItem('berean_auth_token_v1');
+    const token = localStorage.getItem(AUTH_TOKEN_KEY);
     if (token) {
       fetch('/api/auth/me', {
         headers: { Authorization: `Bearer ${token}` }
       })
-        .then(res => res.json())
+        .then(res => {
+          if (res.status === 401) localStorage.removeItem(AUTH_TOKEN_KEY);
+          return res.json();
+        })
         .then(data => {
           if (data.user) {
             setUser(data.user);
-            setLastSyncedAt(data.user.lastSyncedAt || new Date().toISOString());
+            setLastSyncedAt(data.user.lastSyncedAt || null);
+            handleCloudSync();
           }
         })
         .catch(() => {
-          // Token expired or server restarted
+          // Offline -- keep working locally.
         });
     }
-  }, []);
-
-  // Cloud Synchronization Handler
-  const handleCloudSync = useCallback(async () => {
-    setIsSyncing(true);
-    try {
-      const payload = StorageManager.exportAllData();
-      const token = localStorage.getItem('berean_auth_token_v1');
-      
-      const res = await fetch('/api/sync/push', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {})
-        },
-        body: JSON.stringify({ payload })
-      });
-      const data = await res.json();
-      if (data.syncedAt) {
-        setLastSyncedAt(data.syncedAt);
-      }
-    } catch (err) {
-      console.warn('Sync currently working offline. Data safely stored locally.');
-    } finally {
-      setIsSyncing(false);
-    }
-  }, []);
+  }, [handleCloudSync]);
 
   // Track real reading activity (streak, chapters-read count, resume
   // position) whenever the open chapter actually changes -- whether that's
   // Next/Previous, the book/chapter/verse picker, or a cross-tab jump from
   // Devotionals/Plans. This used to only fire from that last case, so
   // normal reading never touched the streak at all.
+  //
+  // Not on first render, though: just opening the app (which restores the
+  // last position) isn't reading, and used to count toward the streak and
+  // chapters-read total. Same for a position restored from the cloud at
+  // sign-in (skipNextReadRecordRef).
+  const isFirstPositionRef = useRef(true);
+  const skipNextReadRecordRef = useRef(false);
   useEffect(() => {
     StorageManager.saveLastReadPosition(selectedBookId, selectedChapter);
+    if (isFirstPositionRef.current || skipNextReadRecordRef.current) {
+      isFirstPositionRef.current = false;
+      skipNextReadRecordRef.current = false;
+      return;
+    }
     StorageManager.recordReadingActivity(`${selectedBookId}.${selectedChapter}`);
     setStats(StorageManager.getStats());
     handleCloudSync();
@@ -277,7 +329,7 @@ export const App: React.FC = () => {
   // webhook, not per-user local storage), since the automatic daily post
   // is triggered by a server-side cron job that has no access to the browser.
   const handleSendDiscordWebhook = async (cfg: DiscordConfig): Promise<{ success: boolean; message: string; verse?: any }> => {
-    const token = localStorage.getItem('berean_auth_token_v1');
+    const token = localStorage.getItem(AUTH_TOKEN_KEY);
     const res = await fetch('/api/discord/test-webhook', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
@@ -295,7 +347,7 @@ export const App: React.FC = () => {
   };
 
   const handleSendVerseToDiscord = async (verse: BibleVerse): Promise<{ success: boolean; message: string }> => {
-    const token = localStorage.getItem('berean_auth_token_v1');
+    const token = localStorage.getItem(AUTH_TOKEN_KEY);
     const authHeader = token ? { Authorization: `Bearer ${token}` } : {};
     const cfgRes = await fetch('/api/discord/config', { headers: authHeader });
     const { config: cfg } = await cfgRes.json();
@@ -325,24 +377,19 @@ export const App: React.FC = () => {
   // token, updates the user in state, and (when the account already had
   // synced data, i.e. login/Google on a returning account) restores it.
   const applyAuthResponse = (data: { token: string; user: UserProfile; cloudData?: any }) => {
-    localStorage.setItem('berean_auth_token_v1', data.token);
+    localStorage.setItem(AUTH_TOKEN_KEY, data.token);
     setUser(data.user);
-    if (data.cloudData) {
-      StorageManager.importAllData(data.cloudData);
-      setHighlights(StorageManager.getHighlights());
-      setBookmarks(StorageManager.getBookmarks());
-      setNotes(StorageManager.getNotes());
-      setPrayers(StorageManager.getPrayers());
-      setPlansProgress(StorageManager.getPlansProgress());
-      setCustomPlans(StorageManager.getCustomPlans());
-      setQuizProgress(StorageManager.getQuizProgress());
-      setStats(StorageManager.getStats());
-      const position = StorageManager.getLastReadPosition();
-      if (position) {
-        setSelectedBookId(position.bookId);
-        setSelectedChapter(position.chapter);
-      }
+    // Merge rather than overwrite: anything done on this device before
+    // signing in is kept alongside what the account already had.
+    StorageManager.mergeWithCloudData(data.cloudData);
+    reloadStateFromStorage();
+    const position = data.cloudData?.lastReadPosition;
+    if (position && (position.bookId !== selectedBookId || position.chapter !== selectedChapter)) {
+      skipNextReadRecordRef.current = true;
+      setSelectedBookId(position.bookId);
+      setSelectedChapter(position.chapter);
     }
+    handleCloudSync();
   };
 
   const handleLogin = async (email: string, pass: string) => {
@@ -366,7 +413,7 @@ export const App: React.FC = () => {
     const data = await res.json();
     if (!res.ok) return { success: false, error: data.error };
 
-    localStorage.setItem('berean_auth_token_v1', data.token);
+    localStorage.setItem(AUTH_TOKEN_KEY, data.token);
     setUser(data.user);
     handleCloudSync();
     return { success: true };
@@ -385,7 +432,7 @@ export const App: React.FC = () => {
   };
 
   const handleLogout = () => {
-    localStorage.removeItem('berean_auth_token_v1');
+    localStorage.removeItem(AUTH_TOKEN_KEY);
     setUser(null);
   };
 
@@ -440,15 +487,21 @@ export const App: React.FC = () => {
           <DevotionalView
             lang={lang}
             onOpenPassageInBible={handleOpenPassageInBible}
-            onSendDiscordVerse={async (ref) => {
-              const cfgRes = await fetch('/api/discord/config');
-              const { config: cfg } = await cfgRes.json();
+            onSendDiscordVerse={!user?.isAdmin ? undefined : async (ref) => {
+              // Both endpoints are admin-only, so they need the session
+              // token -- without it this always failed with "Please sign in".
+              const token = localStorage.getItem(AUTH_TOKEN_KEY);
+              const authHeader: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
+              const cfgRes = await fetch('/api/discord/config', { headers: authHeader });
+              const cfgData = await cfgRes.json();
+              if (!cfgRes.ok) throw new Error(cfgData.error || 'Only the site admin can post to Discord.');
+              const cfg = cfgData.config;
               if (!cfg?.webhookUrl) {
                 throw new Error('Please configure a Discord Webhook URL in the Discord Bot Hub tab first.');
               }
               const res = await fetch('/api/discord/test-webhook', {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: { 'Content-Type': 'application/json', ...authHeader },
                 body: JSON.stringify({
                   webhookUrl: cfg.webhookUrl,
                   language: cfg.language || 'both',
